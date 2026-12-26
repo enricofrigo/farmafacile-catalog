@@ -80,7 +80,7 @@ jobs:
         env:
           CATALOG_SIGNING_PRIVATE_KEY_B64: ${{ secrets.CATALOG_SIGNING_PRIVATE_KEY_B64 }}
         run: |
-          python scripts/build_catalog.py \
+          python -u scripts/build_catalog.py \
             --repo "${{ github.repository }}" \
             --version "${{ steps.meta.outputs.version }}" \
             --tag "${{ steps.meta.outputs.tag }}" \

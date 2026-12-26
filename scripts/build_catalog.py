@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import sqlite3
+import ssl
 import sys
 import tempfile
 import time
@@ -45,12 +46,10 @@ AIFA_SCHEMA_VERSION = 1
 RDM_SCHEMA_VERSION = 1
 
 DEFAULT_AIFA_CSV_URL = "https://drive.aifa.gov.it/farmaci/confezioni_fornitura.csv"
-DEFAULT_RDM_INDEX_URL = (
-    "https://www.dati.salute.gov.it/dati/dettaglioDataset.jsp?menu=dati&idPag=96"
-)
+DEFAULT_RDM_INDEX_URL = "https://www.dati.salute.gov.it/it/dataset/dispositivi-medici"
 DEFAULT_RDM_FALLBACK_ZIP_URL = (
     "https://www.dati.salute.gov.it/sites/default/files/opendata/"
-    "DISPO_RDM_1_20260824_csv.zip"
+    "DISPO_RDM_1_20261221_csv.zip"
 )
 
 USER_AGENT = "FarmaFacile-CatalogBuilder/1.0 (+https://github.com/enricofrigo/farmafacile-catalog)"
@@ -107,6 +106,59 @@ def clean_optional(value: Optional[str]) -> Optional[str]:
     return stripped if stripped else None
 
 
+def create_legacy_tls_ssl_context() -> ssl.SSLContext:
+    """Create a certificate-verified TLS >= 1.2 context compatible with PA servers.
+
+    Some Italian government endpoints (e.g. www.dati.salute.gov.it) negotiate
+    TLS 1.2 with RSA key exchange (AES256-GCM-SHA384 without ECDHE), which
+    OpenSSL 3.5+ on Ubuntu 26.04 excludes from its default cipher list.
+    Certificate and hostname verification remain strictly enabled.
+    """
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+
+    op_legacy = getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0)
+    if op_legacy:
+        ctx.options |= op_legacy
+
+    for cipher_spec in (
+        "DEFAULT:@SECLEVEL=1:AES256-GCM-SHA384:AES128-GCM-SHA256",
+        "DEFAULT:AES256-GCM-SHA384:AES128-GCM-SHA256",
+    ):
+        try:
+            ctx.set_ciphers(cipher_spec)
+            break
+        except ssl.SSLError:
+            continue
+    return ctx
+
+
+def _is_ssl_handshake_error(exc: Exception) -> bool:
+    if isinstance(exc, ssl.SSLError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError):
+        return True
+    return False
+
+
+def open_url(req: urllib.request.Request, *, timeout: int):
+    """Open URL with default TLS first, falling back to legacy-compatible TLS on handshake failure."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except Exception as exc:
+        if not _is_ssl_handshake_error(exc):
+            raise
+        print(
+            f"[info] Standard TLS handshake failed for {req.full_url}; "
+            "retrying with TLS 1.2 legacy-cipher compatibility (certificate verification enabled).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return urllib.request.urlopen(req, timeout=timeout, context=create_legacy_tls_ssl_context())
+
+
 def download_file(
     url: str,
     dest_path: Path,
@@ -125,7 +177,7 @@ def download_file(
                 url,
                 headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
             )
-            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            with open_url(req, timeout=timeout_sec) as resp:
                 status = getattr(resp, "status", 200)
                 if status != 200:
                     raise IOError(f"Unexpected HTTP status {status} for {url}")
@@ -143,6 +195,7 @@ def download_file(
                     f"[warn] Download failed ({attempt}/{retries}) for {url}: {exc}. "
                     f"Retrying in {sleep_sec}s...",
                     file=sys.stderr,
+                    flush=True,
                 )
                 time.sleep(sleep_sec)
 
@@ -195,7 +248,7 @@ def resolve_rdm_zip_url(
 ) -> str:
     try:
         req = urllib.request.Request(index_url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with open_url(req, timeout=60) as resp:
             html = resp.read().decode("utf-8", errors="replace")
         resolved = extract_latest_rdm_zip_url(html)
         if resolved:
@@ -205,6 +258,7 @@ def resolve_rdm_zip_url(
             f"[warn] Could not resolve latest RDM URL from index page ({exc}); "
             f"using fallback {fallback_url}",
             file=sys.stderr,
+            flush=True,
         )
     return fallback_url
 

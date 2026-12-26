@@ -249,6 +249,14 @@ class BuildCatalogTests(unittest.TestCase):
                 finally:
                     conn.close()
 
+    def test_legacy_tls_ssl_context_enforces_certificate_verification(self) -> None:
+        import ssl
+
+        ctx = bc.create_legacy_tls_ssl_context()
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
 
 if __name__ == "__main__":
     unittest.main()
