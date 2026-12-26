@@ -512,8 +512,14 @@ def build_rdm_sqlite(
     generated_at: str,
     source_url: str,
     min_devices: int,
-) -> int:
-    """Parse Ministero della Salute RDM ZIP archive into compact SQLite snapshot."""
+) -> Tuple[int, int, int]:
+    """Parse Ministero della Salute RDM ZIP archive into normalized SQLite snapshot.
+
+    Normalizes repetitive text columns into lookup tables:
+      - rdm_manufacturers(id, name)
+      - rdm_cnd(classificazioneCnd, descrizioneCnd)
+      - medical_devices(..., manufacturerId, classificazioneCnd, ...)
+    """
     validate_zip_magic(zip_path)
     if sqlite_path.exists():
         sqlite_path.unlink()
@@ -526,13 +532,22 @@ def build_rdm_sqlite(
 
         conn.executescript(
             """
+            CREATE TABLE rdm_manufacturers (
+                id INTEGER NOT NULL PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE
+            );
+
+            CREATE TABLE rdm_cnd (
+                classificazioneCnd TEXT NOT NULL PRIMARY KEY,
+                descrizioneCnd TEXT
+            );
+
             CREATE TABLE medical_devices (
                 rdmId TEXT NOT NULL PRIMARY KEY,
                 denominazioneCommerciale TEXT NOT NULL,
-                fabbricante TEXT,
+                manufacturerId INTEGER,
                 cod_catalogo_fabbr_ass TEXT,
                 classificazioneCnd TEXT,
-                descrizioneCnd TEXT,
                 tipologiaDm TEXT,
                 isIscrittoRepertorio INTEGER NOT NULL
             );
@@ -544,8 +559,10 @@ def build_rdm_sqlite(
             """
         )
 
+        manufacturers: Dict[str, int] = {}
+        cnd_map: Dict[str, Optional[str]] = {}
         batch: List[
-            Tuple[str, str, Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], int]
+            Tuple[str, str, Optional[int], Optional[str], Optional[str], Optional[str], int]
         ] = []
 
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -591,15 +608,31 @@ def build_rdm_sqlite(
                         if not rdm_id or not denominazione:
                             continue
 
+                        fabbricante = clean_optional(cell(row, idx_fab))
+                        manufacturer_id: Optional[int] = None
+                        if fabbricante is not None:
+                            manufacturer_id = manufacturers.get(fabbricante)
+                            if manufacturer_id is None:
+                                manufacturer_id = len(manufacturers) + 1
+                                manufacturers[fabbricante] = manufacturer_id
+
+                        cnd_code = clean_optional(cell(row, idx_cnd))
+                        cnd_desc = clean_optional(cell(row, idx_desc_cnd))
+                        if cnd_code is not None:
+                            existing_desc = cnd_map.get(cnd_code)
+                            if existing_desc is None and cnd_desc is not None:
+                                cnd_map[cnd_code] = cnd_desc
+                            elif cnd_code not in cnd_map:
+                                cnd_map[cnd_code] = cnd_desc
+
                         is_iscritto = 1 if (cell(row, idx_iscr) or "").strip().upper() == "S" else 0
                         batch.append(
                             (
                                 rdm_id,
                                 denominazione,
-                                clean_optional(cell(row, idx_fab)),
+                                manufacturer_id,
                                 clean_optional(cell(row, idx_cat)),
-                                clean_optional(cell(row, idx_cnd)),
-                                clean_optional(cell(row, idx_desc_cnd)),
+                                cnd_code,
                                 clean_optional(cell(row, idx_tip)),
                                 is_iscritto,
                             )
@@ -609,9 +642,9 @@ def build_rdm_sqlite(
                             conn.executemany(
                                 """
                                 INSERT OR REPLACE INTO medical_devices
-                                    (rdmId, denominazioneCommerciale, fabbricante, cod_catalogo_fabbr_ass,
-                                     classificazioneCnd, descrizioneCnd, tipologiaDm, isIscrittoRepertorio)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                    (rdmId, denominazioneCommerciale, manufacturerId, cod_catalogo_fabbr_ass,
+                                     classificazioneCnd, tipologiaDm, isIscrittoRepertorio)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 batch,
                             )
@@ -621,15 +654,27 @@ def build_rdm_sqlite(
             conn.executemany(
                 """
                 INSERT OR REPLACE INTO medical_devices
-                    (rdmId, denominazioneCommerciale, fabbricante, cod_catalogo_fabbr_ass,
-                     classificazioneCnd, descrizioneCnd, tipologiaDm, isIscrittoRepertorio)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (rdmId, denominazioneCommerciale, manufacturerId, cod_catalogo_fabbr_ass,
+                     classificazioneCnd, tipologiaDm, isIscrittoRepertorio)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 batch,
             )
             batch.clear()
 
+        conn.executemany(
+            "INSERT INTO rdm_manufacturers (id, name) VALUES (?, ?)",
+            sorted(((mid, name) for name, mid in manufacturers.items()), key=lambda x: x[0]),
+        )
+        conn.executemany(
+            "INSERT INTO rdm_cnd (classificazioneCnd, descrizioneCnd) VALUES (?, ?)",
+            sorted(cnd_map.items(), key=lambda x: x[0]),
+        )
+
         device_count = conn.execute("SELECT COUNT(*) FROM medical_devices").fetchone()[0]
+        manufacturer_count = conn.execute("SELECT COUNT(*) FROM rdm_manufacturers").fetchone()[0]
+        cnd_count = conn.execute("SELECT COUNT(*) FROM rdm_cnd").fetchone()[0]
+
         if device_count < min_devices:
             raise ValueError(
                 f"RDM safety threshold failed: imported {device_count} devices "
@@ -644,12 +689,14 @@ def build_rdm_sqlite(
                 ("version", version),
                 ("generated_at", generated_at),
                 ("device_count", str(device_count)),
+                ("manufacturer_count", str(manufacturer_count)),
+                ("cnd_count", str(cnd_count)),
                 ("source_url", source_url),
             ],
         )
 
         finalize_sqlite_db(conn)
-        return device_count
+        return device_count, manufacturer_count, cnd_count
     finally:
         conn.close()
 
@@ -832,8 +879,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 rdm_zip_path = download_file(rdm_source_url, tmp_dir / "dispositivi_medici.zip")
 
             rdm_sqlite = tmp_dir / f"rdm_catalog_v{RDM_SCHEMA_VERSION}.sqlite"
-            print("[rdm] Building compact SQLite snapshot ...")
-            dev_count = build_rdm_sqlite(
+            print("[rdm] Building normalized SQLite snapshot ...")
+            dev_count, manufacturer_count, cnd_count = build_rdm_sqlite(
                 rdm_zip_path,
                 rdm_sqlite,
                 version=args.version,
@@ -849,7 +896,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             rdm_sha256 = sha256_file(rdm_gz_path)
 
             print(
-                f"[rdm] Done: {dev_count:,} medical devices | "
+                f"[rdm] Done: {dev_count:,} devices, {manufacturer_count:,} manufacturers, "
+                f"{cnd_count:,} CND codes | "
                 f"SQLite {uncompressed_bytes / (1024 * 1024):.2f} MB -> "
                 f"GZIP {compressed_bytes / (1024 * 1024):.2f} MB | sha256={rdm_sha256[:12]}..."
             )
@@ -863,6 +911,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 "compressedBytes": compressed_bytes,
                 "uncompressedBytes": uncompressed_bytes,
                 "recordCount": dev_count,
+                "manufacturerCount": manufacturer_count,
+                "cndCount": cnd_count,
                 "sourceUrl": rdm_source_url,
                 "sourceLicense": "Ministero della Salute Open Data (IODL / CC-BY)",
             }

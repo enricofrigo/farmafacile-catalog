@@ -106,7 +106,12 @@ jobs:
           for key, label in (("aifa", "AIFA Medicines"), ("rdm", "Medical Devices (RDM)")):
               if key in manifest:
                   entry = manifest[key]
-                  extra = f" ({entry['drugCount']:,} AIC6)" if "drugCount" in entry else ""
+                  if "drugCount" in entry:
+                      extra = f" ({entry['drugCount']:,} AIC6)"
+                  elif "manufacturerCount" in entry and "cndCount" in entry:
+                      extra = f" ({entry['manufacturerCount']:,} manufacturers, {entry['cndCount']:,} CND)"
+                  else:
+                      extra = ""
                   uncomp_mb = entry["uncompressedBytes"] / (1024 * 1024)
                   comp_mb = entry["compressedBytes"] / (1024 * 1024)
                   lines.append(

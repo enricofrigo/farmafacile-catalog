@@ -7,7 +7,7 @@ Pipeline open-source che scarica e pre-processa periodicamente i dataset ufficia
 1. **Scheduling automatico trimestrale**: `.github/workflows/build-catalog.yml` gira il 1° gennaio, 1° aprile, 1° luglio e 1° ottobre alle `03:00 UTC` (oltre a poter essere lanciato manualmente da *Actions → Build & Publish Catalog Snapshot → Run workflow*).
 2. **Preprocessing (`scripts/build_catalog.py`)**:
    - Scarica `confezioni_fornitura.csv` da AIFA e lo normalizza in due tabelle: `aifa_drugs` (chiave `codFarmaco` a 6 cifre, eliminando ~25 MB di URL e metadati ripetuti) e `aifa_packages` (chiave `aic` a 9 cifre).
-   - Risolve e scarica lo ZIP più recente del Repertorio Dispositivi Medici (RDM) dal portale Open Data del Ministero della Salute e genera `medical_devices`.
+   - Risolve e scarica lo ZIP più recente del Repertorio Dispositivi Medici (RDM) dal portale Open Data del Ministero della Salute e lo normalizza in `medical_devices`, `rdm_manufacturers` e `rdm_cnd`.
    - Applica controlli di integrità (`PRAGMA integrity_check`, validazione anti-HTML/ZIP, soglie minime di record) prima di comprimere in `.sqlite.gz` deterministico (`mtime=0`).
    - Genera `manifest.json` con versione, URL immutabili del tag di release, dimensioni compresse/decompresse e hash `SHA-256`.
 3. **Distribuzione via GitHub Releases**:

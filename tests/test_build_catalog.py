@@ -43,6 +43,8 @@ SAMPLE_RDM_CSV_VALID = (
     '"TERMOMETRO DIGITALE PRO";"V030101";"TERMOMETRI CLINICI"\n'
     '1;1222;2021-05-10;;N;N;11111111111;11111111111;"BETA CARE";DE;F;"CAT-002;CAT-002B";'
     '"CEROTTO STERILE";"M0501";"CEROTTI"\n'
+    '1;1223;2022-03-15;;N;S;00000000000;00000000000;"ACME MED S.P.A.";IT;F;"CAT-004";'
+    '"TERMOMETRO INFRAROSSI";"V030101";""\n'
     '1;;2021-05-10;;N;S;11111111111;11111111111;"SKIP ME";DE;F;"CAT-003";"MISSING ID";"M01";"X"\n'
 )
 
@@ -154,13 +156,13 @@ class BuildCatalogTests(unittest.TestCase):
                     min_packages=10,
                 )
 
-    def test_build_rdm_sqlite_parses_zip_and_flags(self) -> None:
+    def test_build_rdm_sqlite_parses_zip_and_normalizes_lookup_tables(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             zip_file = make_rdm_zip(tmp_path / "rdm.zip")
             db_file = tmp_path / "rdm.sqlite"
 
-            count = bc.build_rdm_sqlite(
+            dev_count, mfg_count, cnd_count = bc.build_rdm_sqlite(
                 zip_file,
                 db_file,
                 version="2026.12",
@@ -168,19 +170,28 @@ class BuildCatalogTests(unittest.TestCase):
                 source_url="https://example.test/rdm.zip",
                 min_devices=1,
             )
-            self.assertEqual(count, 2)
+            self.assertEqual(dev_count, 3)
+            self.assertEqual(mfg_count, 2)
+            self.assertEqual(cnd_count, 2)
 
             conn = sqlite3.connect(str(db_file))
             try:
                 rows = conn.execute(
-                    "SELECT rdmId, denominazioneCommerciale, cod_catalogo_fabbr_ass, isIscrittoRepertorio "
-                    "FROM medical_devices ORDER BY rdmId"
+                    """
+                    SELECT d.rdmId, d.denominazioneCommerciale, m.name, d.cod_catalogo_fabbr_ass,
+                           d.classificazioneCnd, c.descrizioneCnd, d.isIscrittoRepertorio
+                    FROM medical_devices d
+                    LEFT JOIN rdm_manufacturers m ON d.manufacturerId = m.id
+                    LEFT JOIN rdm_cnd c ON d.classificazioneCnd = c.classificazioneCnd
+                    ORDER BY d.rdmId
+                    """
                 ).fetchall()
                 self.assertEqual(
                     rows,
                     [
-                        ("1221", "TERMOMETRO DIGITALE PRO", "CAT-001", 1),
-                        ("1222", "CEROTTO STERILE", "CAT-002;CAT-002B", 0),
+                        ("1221", "TERMOMETRO DIGITALE PRO", "ACME MED S.P.A.", "CAT-001", "V030101", "TERMOMETRI CLINICI", 1),
+                        ("1222", "CEROTTO STERILE", "BETA CARE", "CAT-002;CAT-002B", "M0501", "CEROTTI", 0),
+                        ("1223", "TERMOMETRO INFRAROSSI", "ACME MED S.P.A.", "CAT-004", "V030101", "TERMOMETRI CLINICI", 1),
                     ],
                 )
             finally:
@@ -224,11 +235,14 @@ class BuildCatalogTests(unittest.TestCase):
             self.assertEqual(manifest["version"], "2026.12")
             self.assertEqual(manifest["tag"], "catalog-2026.12")
 
-            for key, expected_count in (("aifa", 3), ("rdm", 2)):
+            for key, expected_count in (("aifa", 3), ("rdm", 3)):
                 entry = manifest[key]
                 gz_file = out_dir / entry["filename"]
                 self.assertTrue(gz_file.exists())
                 self.assertEqual(entry["recordCount"], expected_count)
+                if key == "rdm":
+                    self.assertEqual(entry["manufacturerCount"], 2)
+                    self.assertEqual(entry["cndCount"], 2)
                 self.assertEqual(entry["compressedBytes"], gz_file.stat().st_size)
                 self.assertEqual(
                     entry["url"],
