@@ -1,0 +1,180 @@
+name: Build & Publish Catalog Snapshot
+
+on:
+  schedule:
+    # Run quarterly on Jan 1, Apr 1, Jul 1, Oct 1 at 03:00 UTC
+    - cron: '0 3 1 1,4,7,10 *'
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: 'Optional version override (e.g. 2026.12; defaults to current UTC YYYY.MM)'
+        required: false
+        default: ''
+        type: string
+      only:
+        description: 'Catalog scope to build'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - aifa
+          - rdm
+      dry_run:
+        description: 'Build and validate snapshots without publishing a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-catalog
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Install optional signing dependency
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_PRIVATE_KEY_B64 != '' }}
+        run: |
+          if [ "$HAS_SIGNING_KEY" = "true" ]; then
+            python -m pip install --upgrade pip
+            python -m pip install cryptography
+          else
+            echo "CATALOG_SIGNING_PRIVATE_KEY_B64 not set; skipping Ed25519 signature."
+          fi
+
+      - name: Resolve version and release tag
+        id: meta
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          if [ -n "$VERSION_OVERRIDE" ]; then
+            VERSION="$VERSION_OVERRIDE"
+          else
+            VERSION="$(date -u +%Y.%m)"
+          fi
+          TAG="catalog-${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VERSION}, tag=${TAG}"
+
+      - name: Build pre-processed SQLite snapshots
+        env:
+          CATALOG_SIGNING_PRIVATE_KEY_B64: ${{ secrets.CATALOG_SIGNING_PRIVATE_KEY_B64 }}
+        run: |
+          python scripts/build_catalog.py \
+            --repo "${{ github.repository }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --only "${{ inputs.only || 'all' }}" \
+            --output-dir dist
+
+      - name: Generate release notes and job summary
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          manifest = json.loads(Path("dist/manifest.json").read_text(encoding="utf-8"))
+          lines = [
+              f"# FarmaFacile Catalog Snapshot `{manifest['version']}`",
+              "",
+              f"- **Generated (UTC):** `{manifest['generatedAt']}`",
+              f"- **Manifest version:** `{manifest['manifestVersion']}`",
+              "",
+              "| Catalog | Records | SQLite size | GZIP size | SHA-256 |",
+              "|---|---:|---:|---:|---|",
+          ]
+          for key, label in (("aifa", "AIFA Medicines"), ("rdm", "Medical Devices (RDM)")):
+              if key in manifest:
+                  entry = manifest[key]
+                  extra = f" ({entry['drugCount']:,} AIC6)" if "drugCount" in entry else ""
+                  uncomp_mb = entry["uncompressedBytes"] / (1024 * 1024)
+                  comp_mb = entry["compressedBytes"] / (1024 * 1024)
+                  lines.append(
+                      f"| {label} | {entry['recordCount']:,}{extra} | {uncomp_mb:.2f} MB | "
+                      f"{comp_mb:.2f} MB | `{entry['sha256']}` |"
+                  )
+          lines.extend([
+              "",
+              "## Data Attribution",
+              "- **AIFA Open Data**: Agenzia Italiana del Farmaco (`confezioni_fornitura.csv`), licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).",
+              "- **RDM Open Data**: Ministero della Salute — Elenco dei Dispositivi Medici.",
+          ])
+          notes = "\n".join(lines) + "\n"
+          Path("dist/RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
+          print(notes)
+          PY
+          cat dist/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+          ls -lh dist/
+
+      - name: Upload build artifacts on dry run
+        if: ${{ inputs.dry_run == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-${{ steps.meta.outputs.version }}-dry-run
+          path: |
+            dist/manifest.json
+            dist/manifest.json.sig
+            dist/RELEASE_NOTES.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          ASSETS=(dist/manifest.json)
+          for f in dist/*.sqlite.gz dist/manifest.json.sig; do
+            if [ -f "$f" ]; then
+              ASSETS+=("$f")
+            fi
+          done
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; updating assets and notes..."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "Catalog Snapshot ${VERSION}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --latest
+          else
+            echo "Creating new release $TAG..."
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "Catalog Snapshot ${VERSION}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --latest
+          fi
+
+      - name: Prune old catalog releases (keep latest 4)
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          OLD_TAGS=$(gh release list --limit 50 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("catalog-"))] | sort_by(.createdAt) | reverse | .[4:] | .[].tagName')
+          for old_tag in $OLD_TAGS; do
+            echo "Pruning old release: $old_tag"
+            gh release delete "$old_tag" --yes --cleanup-tag || true
+          done
