@@ -45,6 +45,86 @@ MANIFEST_VERSION = 1
 AIFA_SCHEMA_VERSION = 1
 RDM_SCHEMA_VERSION = 1
 
+RDM_PROFILE_HOME = "home"
+RDM_PROFILE_FULL = "full"
+RDM_PROFILES = (RDM_PROFILE_HOME, RDM_PROFILE_FULL)
+
+DEFAULT_RDM_MAX_CEASED_YEARS = 5
+DEFAULT_MIN_RDM_DEVICES_HOME = 150_000
+DEFAULT_MIN_RDM_DEVICES_FULL = 1_000_000
+
+# Profile 2 ("home" — Farmacia & Uso Domestico): curated CND prefix whitelist
+# focused on consumer/pharmacy medical devices (~310k records, ~9.5 MB .sqlite.gz)
+# while excluding purely hospital/surgical/implant/dental-lab hardware.
+# New CND prefixes can be appended here whenever needed.
+RDM_HOME_CND_PREFIXES: Tuple[str, ...] = (
+    # M: Medicazioni generali e specialistiche (cerotti, garze, bende, ghiaccio, calze elastiche)
+    "M",
+    # D: Disinfettanti e antisettici
+    "D",
+    # A: Aghi (incl. aghi penna/lancette), siringhe, set infusione domiciliare/diabetologia
+    "A01",
+    "A02",
+    "A0304",
+    # C: Sfigmomanometri meccanici, saturimetri e accessori non invasivi
+    "C90",
+    "C99",
+    # G: Apparato gastrointestinale uso orale/topico/rettale (antireflusso, lassativi, microclismi)
+    "G04",
+    "G05",
+    "G99",
+    # Q01: Odontostomatologia da banco (gel afte/gengive, collutori DM; esclude protesica/ortodonzia)
+    "Q0103",
+    "Q0190",
+    "Q0199",
+    # Q02: Oftalmologia OTC (colliri, lacrime artificiali, soluzioni lenti, occhiali premontati)
+    "Q0203",
+    "Q0210",
+    "Q0299",
+    # Q03: Otorinolaringoiatria (spray nasali, gola, lavaggi nasali)
+    "Q03",
+    # R: Apparato respiratorio domiciliare (maschere aerosol, nebulizzatori, umidificatori)
+    "R03",
+    "R05",
+    "R06",
+    "R99",
+    # T: Guanti non chirurgici, mascherine, protezioni e ausili incontinenza/pannoloni
+    "T0102",
+    "T0206",
+    "T03",
+    "T04",
+    # U: Urogenitale OTC (profilattici, ginecologia/lubrificanti, altri)
+    "U08",
+    "U11",
+    "U90",
+    "U99",
+    # V: Lancette/pungidito (V0104), termometri clinici (V0301), dispositivi vari da banco (V90)
+    "V0104",
+    "V0301",
+    "V90",
+    # W: Diagnostici in vitro domiciliari (strisce glicemia/urine, autotest gravidanza/COVID, glucometri)
+    "W010106",
+    "W010205",
+    "W010216",
+    "W010509",
+    "W020106",
+    # Y: Tutori/ortesi (escl. protesi arto e calzature di serie), cerotti calli/vesciche, lenti a contatto
+    "Y0603",
+    "Y0606",
+    "Y0609",
+    "Y0612",
+    "Y0615",
+    "Y0699",
+    "Y09",
+    "Y210309",
+    # Z: Elettromedicali domestici (pressione/saturimetri, diabete/microinfusori, TENS, aerosol, accessori)
+    "Z120302",
+    "Z1204",
+    "Z1206",
+    "Z1215",
+    "Z1290",
+)
+
 DEFAULT_AIFA_CSV_URL = "https://drive.aifa.gov.it/farmaci/confezioni_fornitura.csv"
 DEFAULT_RDM_INDEX_URL = "https://www.dati.salute.gov.it/it/dataset/dispositivi-medici"
 DEFAULT_RDM_FALLBACK_ZIP_URL = (
@@ -104,6 +184,78 @@ def clean_optional(value: Optional[str]) -> Optional[str]:
         return None
     stripped = value.strip()
     return stripped if stripped else None
+
+
+def parse_iso_date(raw: Optional[str]) -> Optional[str]:
+    """Parse common Ministerial CSV date strings into YYYY-MM-DD, ignoring empty/9999 sentinels."""
+    if not raw:
+        return None
+    s = raw.strip()
+    if not s or "9999" in s:
+        return None
+    # ISO format: YYYY-MM-DD or YYYY-MM-DD HH:MM:SS
+    m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
+    if m_iso:
+        year = int(m_iso.group(1))
+        if year >= 9999:
+            return None
+        return f"{m_iso.group(1)}-{m_iso.group(2)}-{m_iso.group(3)}"
+    # Italian format: DD/MM/YYYY
+    m_it = re.match(r"^(\d{2})/(\d{2})/(\d{4})", s)
+    if m_it:
+        year = int(m_it.group(3))
+        if year >= 9999:
+            return None
+        return f"{m_it.group(3)}-{m_it.group(2)}-{m_it.group(1)}"
+    return None
+
+
+def compute_ceased_cutoff_iso(generated_at: str, max_ceased_years: Optional[int]) -> Optional[str]:
+    """Return YYYY-MM-DD cutoff date `max_ceased_years` before `generated_at`, or None if disabled."""
+    if max_ceased_years is None or max_ceased_years <= 0:
+        return None
+    base = parse_iso_date(generated_at)
+    if base is None:
+        now = datetime.now(timezone.utc)
+        year, month, day = now.year, now.month, now.day
+    else:
+        year, month, day = (int(part) for part in base.split("-"))
+    target_year = year - max_ceased_years
+    # Clamp Feb 29 on non-leap target years
+    if month == 2 and day == 29:
+        day = 28
+    return f"{target_year:04d}-{month:02d}-{day:02d}"
+
+
+def should_include_rdm_device(
+    tipologia_dm: Optional[str],
+    cnd_code: Optional[str],
+    data_fine_validita: Optional[str],
+    data_fine_commercio: Optional[str],
+    *,
+    profile: str = RDM_PROFILE_HOME,
+    ceased_cutoff_iso: Optional[str] = None,
+) -> bool:
+    """Decide whether an RDM CSV row belongs in the target catalog profile."""
+    if profile == RDM_PROFILE_FULL:
+        return True
+    if profile != RDM_PROFILE_HOME:
+        raise ValueError(f"Unsupported RDM profile: {profile!r}")
+
+    if (tipologia_dm or "").strip() != "1":
+        return False
+    if not cnd_code:
+        return False
+
+    if ceased_cutoff_iso:
+        fine_comm = parse_iso_date(data_fine_commercio)
+        if fine_comm is not None and fine_comm < ceased_cutoff_iso:
+            return False
+        fine_val = parse_iso_date(data_fine_validita)
+        if fine_val is not None and fine_val < ceased_cutoff_iso:
+            return False
+
+    return cnd_code.upper().startswith(RDM_HOME_CND_PREFIXES)
 
 
 def create_legacy_tls_ssl_context() -> ssl.SSLContext:
@@ -512,6 +664,8 @@ def build_rdm_sqlite(
     generated_at: str,
     source_url: str,
     min_devices: int,
+    profile: str = RDM_PROFILE_HOME,
+    max_ceased_years: Optional[int] = DEFAULT_RDM_MAX_CEASED_YEARS,
 ) -> Tuple[int, int, int]:
     """Parse Ministero della Salute RDM ZIP archive into normalized SQLite snapshot.
 
@@ -519,8 +673,18 @@ def build_rdm_sqlite(
       - rdm_manufacturers(id, name)
       - rdm_cnd(classificazioneCnd, descrizioneCnd)
       - medical_devices(..., manufacturerId, classificazioneCnd, ...)
+
+    When ``profile="home"`` (default), keeps only pharmacy/home-care CND prefixes
+    and filters out devices ceased/expired more than ``max_ceased_years`` ago.
     """
     validate_zip_magic(zip_path)
+    if profile not in RDM_PROFILES:
+        raise ValueError(f"Unsupported RDM profile: {profile!r} (expected one of {RDM_PROFILES})")
+    ceased_cutoff_iso = (
+        compute_ceased_cutoff_iso(generated_at, max_ceased_years)
+        if profile == RDM_PROFILE_HOME
+        else None
+    )
     if sqlite_path.exists():
         sqlite_path.unlink()
 
@@ -596,9 +760,13 @@ def build_rdm_sqlite(
                     idx_desc_cnd = header_map.get("descrizione_cnd", 14)
                     idx_tip = header_map.get("tipologia_dm", 0)
                     idx_iscr = header_map.get("iscrizione_repertorio", 5)
+                    idx_fine_val = header_map.get("data_fine_validita")
+                    idx_fine_comm = header_map.get("data_fine_commercio")
 
-                    def cell(row: List[str], idx: int) -> Optional[str]:
-                        return row[idx] if idx < len(row) else None
+                    def cell(row: List[str], idx: Optional[int]) -> Optional[str]:
+                        if idx is None or idx >= len(row):
+                            return None
+                        return row[idx]
 
                     for row in reader:
                         if not row or len(row) <= idx_rdm:
@@ -606,6 +774,18 @@ def build_rdm_sqlite(
                         rdm_id = (cell(row, idx_rdm) or "").strip()
                         denominazione = (cell(row, idx_den) or "").strip()
                         if not rdm_id or not denominazione:
+                            continue
+
+                        tipologia_dm = clean_optional(cell(row, idx_tip))
+                        cnd_code = clean_optional(cell(row, idx_cnd))
+                        if not should_include_rdm_device(
+                            tipologia_dm,
+                            cnd_code,
+                            cell(row, idx_fine_val),
+                            cell(row, idx_fine_comm),
+                            profile=profile,
+                            ceased_cutoff_iso=ceased_cutoff_iso,
+                        ):
                             continue
 
                         fabbricante = clean_optional(cell(row, idx_fab))
@@ -616,7 +796,6 @@ def build_rdm_sqlite(
                                 manufacturer_id = len(manufacturers) + 1
                                 manufacturers[fabbricante] = manufacturer_id
 
-                        cnd_code = clean_optional(cell(row, idx_cnd))
                         cnd_desc = clean_optional(cell(row, idx_desc_cnd))
                         if cnd_code is not None:
                             existing_desc = cnd_map.get(cnd_code)
@@ -633,7 +812,7 @@ def build_rdm_sqlite(
                                 manufacturer_id,
                                 clean_optional(cell(row, idx_cat)),
                                 cnd_code,
-                                clean_optional(cell(row, idx_tip)),
+                                tipologia_dm,
                                 is_iscritto,
                             )
                         )
@@ -681,18 +860,22 @@ def build_rdm_sqlite(
                 f"(minimum required: {min_devices})"
             )
 
+        snapshot_info_rows = [
+            ("schema_version", str(RDM_SCHEMA_VERSION)),
+            ("catalog_type", "rdm"),
+            ("profile", profile),
+            ("version", version),
+            ("generated_at", generated_at),
+            ("device_count", str(device_count)),
+            ("manufacturer_count", str(manufacturer_count)),
+            ("cnd_count", str(cnd_count)),
+            ("source_url", source_url),
+        ]
+        if ceased_cutoff_iso is not None:
+            snapshot_info_rows.append(("ceased_cutoff", ceased_cutoff_iso))
         conn.executemany(
             "INSERT INTO snapshot_info (key, value) VALUES (?, ?)",
-            [
-                ("schema_version", str(RDM_SCHEMA_VERSION)),
-                ("catalog_type", "rdm"),
-                ("version", version),
-                ("generated_at", generated_at),
-                ("device_count", str(device_count)),
-                ("manufacturer_count", str(manufacturer_count)),
-                ("cnd_count", str(cnd_count)),
-                ("source_url", source_url),
-            ],
+            snapshot_info_rows,
         )
 
         finalize_sqlite_db(conn)
@@ -801,10 +984,32 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         help="Minimum required AIFA package records (default: 100000)",
     )
     parser.add_argument(
+        "--rdm-profile",
+        choices=RDM_PROFILES,
+        default=RDM_PROFILE_HOME,
+        help=(
+            "RDM filtering profile: 'home' (default, pharmacy & home-care CND subset) "
+            "or 'full' (unfiltered Ministerial catalog)"
+        ),
+    )
+    parser.add_argument(
+        "--rdm-max-ceased-years",
+        type=int,
+        default=DEFAULT_RDM_MAX_CEASED_YEARS,
+        help=(
+            "Exclude devices ceased/expired more than N years ago when --rdm-profile=home "
+            f"(default: {DEFAULT_RDM_MAX_CEASED_YEARS}; set 0 to disable date filtering)"
+        ),
+    )
+    parser.add_argument(
         "--min-rdm-devices",
         type=int,
-        default=1_000_000,
-        help="Minimum required RDM device records (default: 1000000)",
+        default=None,
+        help=(
+            "Minimum required RDM device records "
+            f"(default: {DEFAULT_MIN_RDM_DEVICES_HOME} for 'home', "
+            f"{DEFAULT_MIN_RDM_DEVICES_FULL} for 'full')"
+        ),
     )
     return parser.parse_args(list(argv) if argv is not None else None)
 
@@ -878,15 +1083,26 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 print(f"[rdm] Downloading {rdm_source_url} ...")
                 rdm_zip_path = download_file(rdm_source_url, tmp_dir / "dispositivi_medici.zip")
 
+            min_rdm_devices = (
+                args.min_rdm_devices
+                if args.min_rdm_devices is not None
+                else (
+                    DEFAULT_MIN_RDM_DEVICES_HOME
+                    if args.rdm_profile == RDM_PROFILE_HOME
+                    else DEFAULT_MIN_RDM_DEVICES_FULL
+                )
+            )
             rdm_sqlite = tmp_dir / f"rdm_catalog_v{RDM_SCHEMA_VERSION}.sqlite"
-            print("[rdm] Building normalized SQLite snapshot ...")
+            print(f"[rdm] Building normalized SQLite snapshot (profile={args.rdm_profile}) ...")
             dev_count, manufacturer_count, cnd_count = build_rdm_sqlite(
                 rdm_zip_path,
                 rdm_sqlite,
                 version=args.version,
                 generated_at=generated_at,
                 source_url=rdm_source_url,
-                min_devices=args.min_rdm_devices,
+                min_devices=min_rdm_devices,
+                profile=args.rdm_profile,
+                max_ceased_years=args.rdm_max_ceased_years,
             )
 
             rdm_gz_name = f"rdm_catalog_v{RDM_SCHEMA_VERSION}.sqlite.gz"
@@ -896,8 +1112,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             rdm_sha256 = sha256_file(rdm_gz_path)
 
             print(
-                f"[rdm] Done: {dev_count:,} devices, {manufacturer_count:,} manufacturers, "
-                f"{cnd_count:,} CND codes | "
+                f"[rdm] Done (profile={args.rdm_profile}): {dev_count:,} devices, "
+                f"{manufacturer_count:,} manufacturers, {cnd_count:,} CND codes | "
                 f"SQLite {uncompressed_bytes / (1024 * 1024):.2f} MB -> "
                 f"GZIP {compressed_bytes / (1024 * 1024):.2f} MB | sha256={rdm_sha256[:12]}..."
             )
@@ -905,6 +1121,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             manifest["rdm"] = {
                 "version": args.version,
                 "schemaVersion": RDM_SCHEMA_VERSION,
+                "profile": args.rdm_profile,
                 "filename": rdm_gz_name,
                 "url": build_release_asset_url(args.repo, args.tag, rdm_gz_name),
                 "sha256": rdm_sha256,

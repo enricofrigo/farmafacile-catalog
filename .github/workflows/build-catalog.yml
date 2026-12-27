@@ -20,6 +20,14 @@ on:
           - all
           - aifa
           - rdm
+      rdm_profile:
+        description: 'RDM filtering profile (home = pharmacy & home-care subset, full = unfiltered)'
+        required: false
+        default: 'home'
+        type: choice
+        options:
+          - home
+          - full
       dry_run:
         description: 'Build and validate snapshots without publishing a GitHub Release'
         required: false
@@ -85,6 +93,7 @@ jobs:
             --version "${{ steps.meta.outputs.version }}" \
             --tag "${{ steps.meta.outputs.tag }}" \
             --only "${{ inputs.only || 'all' }}" \
+            --rdm-profile "${{ inputs.rdm_profile || 'home' }}" \
             --output-dir dist
 
       - name: Generate release notes and job summary
@@ -109,7 +118,9 @@ jobs:
                   if "drugCount" in entry:
                       extra = f" ({entry['drugCount']:,} AIC6)"
                   elif "manufacturerCount" in entry and "cndCount" in entry:
-                      extra = f" ({entry['manufacturerCount']:,} manufacturers, {entry['cndCount']:,} CND)"
+                      profile = entry.get("profile")
+                      profile_part = f"profile={profile}, " if profile else ""
+                      extra = f" ({profile_part}{entry['manufacturerCount']:,} manufacturers, {entry['cndCount']:,} CND)"
                   else:
                       extra = ""
                   uncomp_mb = entry["uncompressedBytes"] / (1024 * 1024)

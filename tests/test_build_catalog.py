@@ -49,6 +49,32 @@ SAMPLE_RDM_CSV_VALID = (
 )
 
 
+SAMPLE_RDM_CSV_MIXED_PROFILES = (
+    'tipologia_dm;progressivo_dm_ass;data_prima_pubblicazione;dm_riferimento;gruppo_dm_simili;'
+    'iscrizione_repertorio;data_inizio_validita;data_fine_validita;fabbricante_assemblatore;'
+    'cod_fiscale;PARTITAIVA_VATNUMBER_MAND;cod_catalogo_fabbr_ass;denominazione_commerciale;'
+    'classificazione_cnd;descrizione_cnd;data_fine_commercio\n'
+    # Included: active pharmacy products (both S and N)
+    '1;1001;2020-01-01;;;N;2020-01-01;9999-12-31;"ABOCA S.P.A.";;;"NEO-1";"NEOBIANACID";"G0401";"ANTIACIDI";""\n'
+    '1;1002;2021-01-01;;;S;2021-01-01;9999-12-31;"OMRON";;;"OM-1";"MISURATORE PRESSIONE";"Z1203020501";"SFIGMO";""\n'
+    '1;1003;2022-01-01;;;N;2022-01-01;9999-12-31;"ROCHE";;;"AC-1";"ACCU-CHEK SET";"A030401";"SET INFUSIONE";""\n'
+    '1;1004;2022-01-01;;;N;2022-01-01;9999-12-31;"CURADEN";;;"CUR-1";"CURASEPT GEL";"Q0199";"ODONTOIATRIA ALTRI";""\n'
+    # Included: ceased recently (within 5-year cutoff relative to 2026-12-27 -> >= 2021-12-27)
+    '1;1005;2019-01-01;;;S;2019-01-01;9999-12-31;"ARTSANA";;;"PIC-1";"CEROTTO CLASSICO";"M0501";"CEROTTI";"2023-06-01 00:00:00"\n'
+    # Excluded in home: ceased >5 years ago
+    '1;2001;2010-01-01;;;S;2010-01-01;9999-12-31;"OLD MED";;;"OLD-1";"CEROTTO VECCHIO";"M0501";"CEROTTI";"2018-03-10 00:00:00"\n'
+    # Excluded in home: validity ended >5 years ago
+    '1;2002;2010-01-01;;;S;2010-01-01;2015-05-01 00:00:00;"OLD MED";;;"OLD-2";"TERMOMETRO VECCHIO";"V030101";"TERMOMETRI";""\n'
+    # Excluded in home: hospital/surgical/implant/dental-pro CND
+    '1;2003;2022-01-01;;;S;2022-01-01;9999-12-31;"SYNTHES";;;"SYN-1";"VITE DA CORTICALE 5.5X35";"P09120601";"VITI DA CORTICALE";""\n'
+    '1;2004;2022-01-01;;;S;2022-01-01;9999-12-31;"AESCULAP";;;"AES-1";"PINZA ORTOPEDICA";"L091199";"STRUMENTARIO ORTOPEDICO";""\n'
+    '1;2005;2022-01-01;;;S;2022-01-01;9999-12-31;"DENTAL CO";;;"DEN-1";"BRACKET ORTODONTICO";"Q010403";"BRACKETS";""\n'
+    '1;2006;2022-01-01;;;S;2022-01-01;9999-12-31;"HOSP CO";;;"HOS-1";"KIT CHIRURGICO STERILE";"T0202";"KIT CHIRURGICI";""\n'
+    # Excluded in home: tipologia_dm=2 (unclassified assembly kit)
+    '2;2007;2022-01-01;;;S;2022-01-01;9999-12-31;"KIT CO";;;"KIT-1";"SET PLACCA E VITI";"";"";""\n'
+)
+
+
 def make_rdm_zip(path: Path, csv_content: str = SAMPLE_RDM_CSV_VALID) -> Path:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("DISPO_RDM_1_20261201.csv", csv_content.encode("utf-8"))
@@ -241,6 +267,7 @@ class BuildCatalogTests(unittest.TestCase):
                 self.assertTrue(gz_file.exists())
                 self.assertEqual(entry["recordCount"], expected_count)
                 if key == "rdm":
+                    self.assertEqual(entry["profile"], bc.RDM_PROFILE_HOME)
                     self.assertEqual(entry["manufacturerCount"], 2)
                     self.assertEqual(entry["cndCount"], 2)
                 self.assertEqual(entry["compressedBytes"], gz_file.stat().st_size)
@@ -262,6 +289,57 @@ class BuildCatalogTests(unittest.TestCase):
                     self.assertEqual(conn.execute("PRAGMA integrity_check;").fetchone()[0].lower(), "ok")
                 finally:
                     conn.close()
+
+    def test_rdm_home_profile_filters_hospital_and_old_ceased_devices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            zip_file = make_rdm_zip(tmp_path / "rdm_mixed.zip", SAMPLE_RDM_CSV_MIXED_PROFILES)
+            home_db = tmp_path / "rdm_home.sqlite"
+            full_db = tmp_path / "rdm_full.sqlite"
+
+            home_count, home_mfg, home_cnd = bc.build_rdm_sqlite(
+                zip_file,
+                home_db,
+                version="2026.12",
+                generated_at="2026-12-27T08:00:00Z",
+                source_url="https://example.test/rdm.zip",
+                min_devices=1,
+                profile=bc.RDM_PROFILE_HOME,
+                max_ceased_years=5,
+            )
+            self.assertEqual(home_count, 5)
+            self.assertEqual(home_mfg, 5)
+            self.assertEqual(home_cnd, 5)
+
+            conn = sqlite3.connect(str(home_db))
+            try:
+                ids = [r[0] for r in conn.execute("SELECT rdmId FROM medical_devices ORDER BY rdmId").fetchall()]
+                self.assertEqual(ids, ["1001", "1002", "1003", "1004", "1005"])
+                info = dict(conn.execute("SELECT key, value FROM snapshot_info").fetchall())
+                self.assertEqual(info["profile"], "home")
+                self.assertEqual(info["ceased_cutoff"], "2021-12-27")
+            finally:
+                conn.close()
+
+            full_count, _, _ = bc.build_rdm_sqlite(
+                zip_file,
+                full_db,
+                version="2026.12",
+                generated_at="2026-12-27T08:00:00Z",
+                source_url="https://example.test/rdm.zip",
+                min_devices=1,
+                profile=bc.RDM_PROFILE_FULL,
+            )
+            self.assertEqual(full_count, 12)
+
+    def test_parse_iso_date_and_cutoff(self) -> None:
+        self.assertEqual(bc.parse_iso_date("2024-06-15 00:00:00"), "2024-06-15")
+        self.assertEqual(bc.parse_iso_date("15/06/2024"), "2024-06-15")
+        self.assertIsNone(bc.parse_iso_date("9999-12-31 00:00:00"))
+        self.assertIsNone(bc.parse_iso_date(""))
+        self.assertEqual(bc.compute_ceased_cutoff_iso("2026-12-27T08:00:00Z", 5), "2021-12-27")
+        self.assertEqual(bc.compute_ceased_cutoff_iso("2024-02-29T00:00:00Z", 5), "2019-02-28")
+        self.assertIsNone(bc.compute_ceased_cutoff_iso("2026-12-27T08:00:00Z", 0))
 
     def test_legacy_tls_ssl_context_enforces_certificate_verification(self) -> None:
         import ssl
